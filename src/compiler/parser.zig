@@ -204,6 +204,11 @@ pub const ProtoBuilder = struct {
     upvalues: std.ArrayList(Upvaldesc), // Upvalue descriptors for this function
     parent: ?*ProtoBuilder, // For function scope hierarchy
     local_decl_seq: u32 = 0,
+    // Monotone: a local of this function was ever captured or declared
+    // to-be-closed. Gates the CLOSE a goto-targeted label must emit for
+    // jumps that leave closeable blocks (PUC's createlabel), since the
+    // crossed blocks are already parsed and gone by label time.
+    ever_captured: bool = false,
     // Constant deduplication maps (string content -> const_refs index)
     string_constants: std.StringHashMap(u32),
     // Label tracking for goto support
@@ -238,10 +243,14 @@ pub const ProtoBuilder = struct {
             .pending_gotos = .{},
         };
 
+
         // All functions have _ENV as upvalue[0].
         if (parent) |p| {
             // Nested function: bind _ENV to the nearest visible _ENV in parent scope.
             if (p.findVariable("_ENV")) |env_reg| {
+                // A local _ENV escapes into this closure like any other
+                // captured local: its declaring block must emit CLOSE.
+                p.markCaptured(env_reg);
                 try builder.upvalues.append(allocator, .{ .instack = true, .idx = env_reg, .name = "_ENV" });
             } else {
                 var env_upidx: u8 = 0;
@@ -352,6 +361,20 @@ pub const ProtoBuilder = struct {
         const instr = Instruction.initABC(op, a, b, c);
         try self.code.append(self.allocator, instr);
         try self.lineinfo.append(self.allocator, self.current_line);
+    }
+
+    /// Emit a CLOSE that closes upvalues and to-be-closed slots at or
+    /// above `reg`.
+    pub fn emitClose(self: *ProtoBuilder, reg: u8) !void {
+        try self.emit(.CLOSE, reg, 0, 0);
+    }
+
+    /// Record that the local in `reg` escapes (closure capture or
+    /// to-be-closed declaration), so goto-targeted labels know their
+    /// CLOSE is meaningful (see ever_captured).
+    pub fn markCaptured(self: *ProtoBuilder, reg: u8) void {
+        _ = reg; // kept for call-site documentation of which local escaped
+        self.ever_captured = true;
     }
 
     pub fn emitWithK(self: *ProtoBuilder, op: opcodes.OpCode, a: u8, b: u8, c: u8, k: bool) !void {
@@ -1230,7 +1253,9 @@ pub const ProtoBuilder = struct {
         const upval_idx: u8 = @intCast(self.upvalues.items.len);
         switch (parent_loc) {
             .local => |reg| {
-                // Parent has it as a local - capture from parent's stack
+                // Parent has it as a local - capture from parent's stack.
+                // The declaring block's CLOSE instructions become meaningful.
+                parent.markCaptured(reg);
                 try self.upvalues.append(self.allocator, .{ .instack = true, .idx = reg, .name = name });
             },
             .upvalue => |idx| {
@@ -4124,9 +4149,12 @@ pub const Parser = struct {
         self.advance(); // consume 'end'
 
         // Close upvalues for the loop variable before FORLOOP
-        // This ensures closures capture the value, not the register
+        // This ensures closures capture the value, not the register.
+        // Unconditional: the count hook's *2 calibration
+        // (runCountHookIfNeeded) assumes every loop back edge carries
+        // this CLOSE, keeping db.lua's PUC-derived count windows valid.
         self.proto.current_line = do_line;
-        try self.proto.emit(.CLOSE, base_reg + 3, 0, 0);
+        try self.proto.emitClose(base_reg + 3);
 
         // FORLOOP: increment and check, jump back if continuing
         self.proto.current_line = do_line;
@@ -4263,6 +4291,9 @@ pub const Parser = struct {
 
         // Mark to-be-closed state before loop dispatch.
         // Must run before TFORPREP, otherwise empty iterators skip TBC.
+        // The TBC slot makes the enclosing block closeable: a goto jumping
+        // out of the loop must close it (see ever_captured).
+        self.proto.markCaptured(base_reg + 3);
         self.proto.current_line = do_line;
         try self.proto.emit(.TBC, base_reg + 3, 0, 0);
         self.active_tbc_count += 1;
@@ -4312,9 +4343,12 @@ pub const Parser = struct {
         const end_line: u32 = @intCast(self.current.line);
         self.advance(); // consume 'end'
 
-        // Close upvalues and TBC state before TFORCALL (end of iteration)
+        // Close captured loop variables before TFORCALL (end of iteration).
+        // The to-be-closed slot at base_reg + 3 must survive iterations, so
+        // this close starts at the loop variables. Unconditional: see the
+        // count hook's *2 calibration in runCountHookIfNeeded.
         self.proto.current_line = do_line;
-        try self.proto.emit(.CLOSE, base_reg + 3, 0, 0);
+        try self.proto.emitClose(base_reg + 4);
 
         // TFORCALL: call iterator and store results
         const tforcall_addr = @as(u32, @intCast(self.proto.code.items.len));
@@ -4331,9 +4365,11 @@ pub const Parser = struct {
         // Patch TFORLOOP to jump back to loop start
         self.proto.patchFORInstr(tforloop_addr, loop_start);
 
-        // Close upvalues and TBC state when loop exits (after TFORLOOP falls through)
+        // Close upvalues and TBC state when loop exits (after TFORLOOP
+        // falls through). Unconditional, as in PUC: the to-be-closed slot
+        // must be finalized regardless of captures.
         self.proto.current_line = end_line;
-        try self.proto.emit(.CLOSE, base_reg + 3, 0, 0);
+        try self.proto.emitClose(base_reg + 3);
 
         // Patch all break jumps to after the loop
         const end_addr = @as(u32, @intCast(self.proto.code.items.len));
@@ -4389,10 +4425,6 @@ pub const Parser = struct {
         // Parse loop body
         try self.parseStatements();
 
-        // Release loop body scope and temporaries
-        self.leaveScope();
-        self.proto.resetTemps(body_mark);
-
         // Expect 'end'
         if (!(self.current.kind == .Keyword and std.mem.eql(u8, self.current.lexeme, "end"))) {
             return error.ExpectedEnd;
@@ -4400,14 +4432,27 @@ pub const Parser = struct {
         self.advance(); // consume 'end'
 
         // Close loop-scope locals/upvalues at end of each iteration before
-        // jumping back to reevaluate the condition.
-        self.proto.current_line = do_line;
-        try self.proto.emit(.CLOSE, break_close_reg, 0, 0);
+        // jumping back to reevaluate the condition. The back edge is
+        // attributed to the last body line (as in PUC): using the
+        // condition line would fire two line events per iteration.
+        var back_line = do_line;
+        if (self.proto.lineinfo.items.len > 0) {
+            const ln = self.proto.lineinfo.items[self.proto.lineinfo.items.len - 1];
+            if (ln > 0) back_line = ln;
+        }
+        self.proto.current_line = back_line;
+        // Unconditional: see the count hook's *2 calibration in
+        // runCountHookIfNeeded.
+        try self.proto.emitClose(break_close_reg);
 
         // Jump back to loop start
         const back_offset = @as(i32, @intCast(loop_start)) - @as(i32, @intCast(self.proto.code.items.len)) - 1;
         self.proto.current_line = do_line;
         try self.proto.emitJMP(@intCast(back_offset));
+
+        // Release loop body scope and temporaries
+        self.leaveScope();
+        self.proto.resetTemps(body_mark);
 
         // Patch exit jump and all break jumps to after the loop
         const end_addr = @as(u32, @intCast(self.proto.code.items.len));
@@ -4506,9 +4551,12 @@ pub const Parser = struct {
 
         // Close only variables that belong to the current loop scope.
         // Using CLOSE 0 would also close unrelated outer upvalues.
+        // Unconditional: the loop body is still being parsed, so its
+        // capture flag is not final here, and a break runs once per loop
+        // exit — the dispatch is not worth a stale-flag soundness hole.
         const close_reg = self.loop_close_regs.items[self.loop_close_regs.items.len - 1];
         self.proto.current_line = break_line;
-        try self.proto.emit(.CLOSE, close_reg, 0, 0);
+        try self.proto.emitClose(close_reg);
 
         // Emit JMP to be patched later at end of loop
         self.proto.current_line = break_line;
@@ -4599,6 +4647,27 @@ pub const Parser = struct {
         };
         try self.proto.labels.put(label_name, label);
         try self.active_label_names.append(self.proto.allocator, label_name);
+
+        // A goto arriving from a deeper block may leave the scope of
+        // captured or to-be-closed slots whose blocks never see the jump
+        // (their close scopes are gone by label time), so the label itself
+        // must close everything above its own level — PUC's createlabel.
+        // Falling through is safe: nothing closeable lives at or above
+        // locals_top here. Gated on ever_captured to keep goto-as-continue
+        // code free of no-op CLOSE dispatch.
+        var needs_close = false;
+        for (self.proto.pending_gotos.items) |pending| {
+            if (!std.mem.eql(u8, pending.name, label_name)) continue;
+            if (!self.isScopeAncestor(label.scope_id, pending.scope_id)) continue;
+            if (pending.scope_id != label.scope_id) {
+                needs_close = true;
+                break;
+            }
+        }
+        if (needs_close and self.proto.ever_captured) {
+            self.proto.current_line = @intCast(label_line);
+            try self.proto.emitClose(self.proto.locals_top);
+        }
 
         // Patch any pending gotos to this label
         var i: usize = 0;
@@ -4949,6 +5018,7 @@ pub const Parser = struct {
         i = 0;
         while (i < var_count) : (i += 1) {
             if (var_is_close[i]) {
+                self.proto.markCaptured(first_reg + i);
                 try self.proto.emit(.TBC, first_reg + i, 0, 0);
                 self.active_tbc_count += 1;
             }

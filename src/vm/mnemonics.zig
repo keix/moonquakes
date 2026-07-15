@@ -1507,6 +1507,10 @@ pub fn execute(vm: *VM, proto: *const ProtoObject) !ReturnValue {
 
 inline fn runCountHookIfNeeded(vm: *VM) !void {
     if (vm.hooks.count == 0 or vm.hooks.in_hook) return;
+    // *2 calibration: every loop back edge carries an unconditional CLOSE
+    // (see the parser's loop emission), so our instruction stream runs at
+    // roughly twice PUC's per iteration. Halving the effective rate keeps
+    // count hooks aligned with PUC-derived expectations (db.lua).
     if (vm.hooks.countdown == 0) vm.hooks.countdown = vm.hooks.count * 2;
     vm.hooks.countdown -|= 1;
     if (vm.hooks.countdown == 0) {
