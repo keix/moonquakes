@@ -3357,11 +3357,15 @@ fn opCALL(vm: *VM, ci: *CallInfo, inst: Instruction) !ExecuteResult {
                 native_call_args[i] = vm.stack[vm.base + a + 1 + @as(u32, @intCast(i))];
             }
             vm.top = vm.base + a + 1 + nargs;
-            try hook_state.onCallTransfer(vm, null, .{ .stack = .{
-                .start = 1,
-                .src_base = vm.base + a + 1,
-                .count = nargs,
-            } }, executeSyncMM);
+            {
+                vm.hooks.event_callee = nc;
+                defer vm.hooks.event_callee = null;
+                try hook_state.onCallTransfer(vm, null, .{ .stack = .{
+                    .start = 1,
+                    .src_base = vm.base + a + 1,
+                    .count = nargs,
+                } }, executeSyncMM);
+            }
             const native_result = try call.invokeNativeOnStack(vm, nc, a, nargs, nresults, top_defined);
             const result_end = native_result.result_end;
             if (result_end < frame_max) {
@@ -3370,7 +3374,11 @@ fn opCALL(vm: *VM, ci: *CallInfo, inst: Instruction) !ExecuteResult {
                 }
             }
             vm.top = if (c == 0) result_end else frame_max;
-            try emitNativeReturnHook(vm, nc.func.id, native_call_args[0..native_call_arg_count], native_result);
+            {
+                vm.hooks.event_callee = nc;
+                defer vm.hooks.event_callee = null;
+                try emitNativeReturnHook(vm, nc.func.id, native_call_args[0..native_call_arg_count], native_result);
+            }
             return .LoopContinue;
         }
     }
