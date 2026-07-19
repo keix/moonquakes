@@ -159,6 +159,19 @@ fn scanChildren(self: anytype, obj: *GCObject) void {
                     }
                 }
                 // weak_keys (ephemerons): defer to propagateEphemerons
+
+                // Strings are Lua *values*, never weak: cleanWeakTableEntries
+                // skips them, so unmarked string values would be swept while
+                // still referenced by the table. Keep them alive here.
+                if (table.hasWeakValues()) {
+                    var val_iter = table.hash_part.iterator();
+                    while (val_iter.next()) |entry| {
+                        const v = entry.value_ptr.*;
+                        if (v.isString()) {
+                            markGray(self, v.object);
+                        }
+                    }
+                }
             } else {
                 // Strong table: mark all keys and values
                 var iter = table.hash_part.iterator();
