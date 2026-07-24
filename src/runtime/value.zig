@@ -208,6 +208,14 @@ pub const TValue = union(enum) {
         };
     }
 
+    pub fn fromInt(i: i64) TValue {
+        return .{ .integer = i };
+    }
+
+    pub fn fromBool(b: bool) TValue {
+        return .{ .boolean = b };
+    }
+
     pub fn fromString(str: *StringObject) TValue {
         return .{ .object = &str.header };
     }
