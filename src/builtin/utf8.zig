@@ -192,11 +192,16 @@ pub fn nativeUtf8Codes(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !v
     // In lax mode pass iterator state table { s = string, lax = true }.
     if (nresults > 1) {
         if (lax) {
+            // The state table has no root until it lands on the stack:
+            // hold it across the key allocations, and allocate each key
+            // right before the set that stores it.
             const state = try vm.gc().allocTable();
+            if (!vm.pushTempRoot(TValue.fromTable(state))) return error.OutOfMemory;
+            defer vm.popTempRoots(1);
             const key_s = try vm.gc().allocString("s");
-            const key_lax = try vm.gc().allocString("lax");
             try vm.gc().tableSet(state, TValue.fromString(key_s), str_arg);
-            try vm.gc().tableSet(state, TValue.fromString(key_lax), .{ .boolean = true });
+            const key_lax = try vm.gc().allocString("lax");
+            try vm.gc().tableSet(state, TValue.fromString(key_lax), TValue.fromBool(true));
             vm.stack[vm.base + func_reg + 1] = TValue.fromTable(state);
         } else {
             vm.stack[vm.base + func_reg + 1] = str_arg;
@@ -226,11 +231,12 @@ pub fn nativeUtf8CodesIterator(vm: anytype, func_reg: u32, nargs: u32, nresults:
     var str_obj: ?*object.StringObject = state_arg.asString();
     if (str_obj == null) {
         if (state_arg.asTable()) |state_tbl| {
+            // Use each key before the next allocation can collect it.
             const key_s = try vm.gc().allocString("s");
-            const key_lax = try vm.gc().allocString("lax");
             if (state_tbl.get(TValue.fromString(key_s))) |s_val| {
                 str_obj = s_val.asString();
             }
+            const key_lax = try vm.gc().allocString("lax");
             if (state_tbl.get(TValue.fromString(key_lax))) |lax_val| {
                 lax = lax_val.toBoolean();
             }
