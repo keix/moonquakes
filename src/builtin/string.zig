@@ -831,6 +831,13 @@ fn getGsubReplacement(
         var args_buf: [32]TValue = undefined;
         var arg_count: usize = 0;
 
+        // args_buf is a native buffer the collector cannot see: each
+        // capture string must be temp-rooted or the next capture's
+        // allocation can sweep it before callValue stages the arguments
+        // onto the VM stack.
+        var rooted: u8 = 0;
+        defer vm.popTempRoots(rooted);
+
         if (matcher.capture_count > 0) {
             var i: u32 = 0;
             while (i < matcher.capture_count and i < 32) : (i += 1) {
@@ -840,6 +847,8 @@ fn getGsubReplacement(
                 } else {
                     const cap_str = try vm.gc().allocString(str[cap.start..cap.end]);
                     args_buf[arg_count] = TValue.fromString(cap_str);
+                    if (!vm.pushTempRoot(args_buf[arg_count])) return error.OutOfMemory;
+                    rooted += 1;
                 }
                 arg_count += 1;
             }
