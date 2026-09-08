@@ -367,8 +367,11 @@ pub fn nativeTableConcat(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) 
     };
     defer result.deinit(allocator);
 
+    // start <= end here (empty range returned above). Increment only after
+    // the end check: with end == math.maxinteger a trailing `i += 1` would
+    // overflow after the last element.
     var i: i64 = start;
-    while (i <= end) : (i += 1) {
+    while (true) {
         if (i > start) {
             result.appendSlice(allocator, sep) catch {
                 vm.stack[vm.base + func_reg] = .nil;
@@ -411,6 +414,9 @@ pub fn nativeTableConcat(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) 
             const msg = std.fmt.bufPrint(&msg_buf, "invalid value at index {d}", .{i}) catch "invalid value";
             return vm.raiseString(msg);
         }
+
+        if (i == end) break;
+        i += 1;
     }
 
     // Allocate result string

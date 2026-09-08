@@ -2346,23 +2346,25 @@ pub fn nativeStringFormat(vm: anytype, func_reg: u32, nargs: u32, nresults: u32)
             i += 1;
         }
 
-        // Parse width
+        // Parse width. Stop accumulating past the digit limit (the checks
+        // below reject those formats) so a "%<hundreds of digits>d" format
+        // cannot overflow the accumulator before it is rejected.
         var width: usize = 0;
         var width_digits: usize = 0;
         while (i < fmt.len and fmt[i] >= '0' and fmt[i] <= '9') {
-            width = width * 10 + (fmt[i] - '0');
+            if (width_digits <= 3) width = width * 10 + (fmt[i] - '0');
             width_digits += 1;
             i += 1;
         }
 
-        // Parse precision
+        // Parse precision (same digit-limit guard as width)
         var precision: ?usize = null;
         var precision_digits: usize = 0;
         if (i < fmt.len and fmt[i] == '.') {
             i += 1;
             precision = 0;
             while (i < fmt.len and fmt[i] >= '0' and fmt[i] <= '9') {
-                precision.? = precision.? * 10 + (fmt[i] - '0');
+                if (precision_digits <= 3) precision.? = precision.? * 10 + (fmt[i] - '0');
                 precision_digits += 1;
                 i += 1;
             }
