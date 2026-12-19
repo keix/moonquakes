@@ -7,6 +7,8 @@ const std = @import("std");
 const TValue = @import("../runtime/value.zig").TValue;
 const object = @import("../runtime/gc/object.zig");
 const TableObject = object.TableObject;
+const results = @import("results.zig");
+const oserror = @import("oserror.zig");
 
 fn makeShellScript(allocator: std.mem.Allocator, cmd: []const u8) ![]u8 {
     if (std.mem.trim(u8, cmd, " \t\r\n").len == 0) {
@@ -383,23 +385,15 @@ pub fn nativeOsDifftime(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !
 /// Returns: true, "exit", exitcode OR nil, "signal", signum
 /// If command is nil, returns true if shell is available
 pub fn nativeOsExecute(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void {
-    if (nresults == 0) return;
-
     // If no command, check if shell is available
     if (nargs < 1 or vm.stack[vm.base + func_reg + 1] == .nil) {
         // Shell is available on POSIX systems
-        vm.stack[vm.base + func_reg] = .{ .boolean = true };
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.{ .boolean = true }});
     }
 
     const cmd_arg = vm.stack[vm.base + func_reg + 1];
     const cmd_obj = cmd_arg.asString() orelse {
-        vm.stack[vm.base + func_reg] = .nil;
-        if (nresults >= 2) {
-            const err_msg = try vm.gc().allocString("bad argument #1 to 'execute' (string expected)");
-            vm.stack[vm.base + func_reg + 1] = TValue.fromString(err_msg);
-        }
-        return;
+        return results.retStatusMessage(vm, func_reg, nresults, .nil, "bad argument #1 to 'execute' (string expected)", @intFromEnum(std.c.E.INVAL));
     };
     const cmd = cmd_obj.asSlice();
     const script = try makeShellScript(vm.gc().allocator, cmd);
@@ -411,15 +405,7 @@ pub fn nativeOsExecute(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !v
         .argv = &[_][]const u8{ "/bin/sh", "-c", script },
     }) catch {
         // Command failed to execute
-        vm.stack[vm.base + func_reg] = .nil;
-        if (nresults >= 2) {
-            const exit_key = try vm.gc().allocString("exit");
-            vm.stack[vm.base + func_reg + 1] = TValue.fromString(exit_key);
-        }
-        if (nresults >= 3) {
-            vm.stack[vm.base + func_reg + 2] = .{ .integer = 127 };
-        }
-        return;
+        return results.retStatusMessage(vm, func_reg, nresults, .nil, "exit", 127);
     };
     defer vm.gc().allocator.free(result.stdout);
     defer vm.gc().allocator.free(result.stderr);
@@ -427,34 +413,15 @@ pub fn nativeOsExecute(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !v
     // Check termination type
     switch (result.term) {
         .Exited => |code| {
-            // Normal exit
-            if (code == 0) {
-                vm.stack[vm.base + func_reg] = .{ .boolean = true };
-            } else {
-                vm.stack[vm.base + func_reg] = .nil;
-            }
-            if (nresults >= 2) {
-                const exit_key = try vm.gc().allocString("exit");
-                vm.stack[vm.base + func_reg + 1] = TValue.fromString(exit_key);
-            }
-            if (nresults >= 3) {
-                vm.stack[vm.base + func_reg + 2] = .{ .integer = @intCast(code) };
-            }
+            const status: TValue = if (code == 0) .{ .boolean = true } else .nil;
+            return results.retStatusMessage(vm, func_reg, nresults, status, "exit", code);
         },
-        .Signal => |sig| {
-            // Killed by signal
-            vm.stack[vm.base + func_reg] = .nil;
-            if (nresults >= 2) {
-                const sig_key = try vm.gc().allocString("signal");
-                vm.stack[vm.base + func_reg + 1] = TValue.fromString(sig_key);
-            }
-            if (nresults >= 3) {
-                vm.stack[vm.base + func_reg + 2] = .{ .integer = @intCast(sig) };
-            }
+        // Killed or stopped by a signal.
+        .Signal, .Stopped => |sig| {
+            return results.retStatusMessage(vm, func_reg, nresults, .nil, "signal", sig);
         },
-        else => {
-            // Unknown termination (stopped, etc.)
-            vm.stack[vm.base + func_reg] = .nil;
+        .Unknown => |code| {
+            return results.retStatusMessage(vm, func_reg, nresults, .nil, "exit", code);
         },
     }
 }
@@ -520,22 +487,12 @@ pub fn nativeOsGetenv(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !vo
 /// os.remove(filename) - Deletes the file (or empty directory) with the given name
 pub fn nativeOsRemove(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void {
     if (nargs < 1) {
-        if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-        if (nresults >= 2) {
-            const err_msg = try vm.gc().allocString("bad argument #1 to 'remove' (string expected)");
-            vm.stack[vm.base + func_reg + 1] = TValue.fromString(err_msg);
-        }
-        return;
+        return results.retStatusMessage(vm, func_reg, nresults, .nil, "bad argument #1 to 'remove' (string expected)", @intFromEnum(std.c.E.INVAL));
     }
 
     const filename_arg = vm.stack[vm.base + func_reg + 1];
     const filename_obj = filename_arg.asString() orelse {
-        if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-        if (nresults >= 2) {
-            const err_msg = try vm.gc().allocString("bad argument #1 to 'remove' (string expected)");
-            vm.stack[vm.base + func_reg + 1] = TValue.fromString(err_msg);
-        }
-        return;
+        return results.retStatusMessage(vm, func_reg, nresults, .nil, "bad argument #1 to 'remove' (string expected)", @intFromEnum(std.c.E.INVAL));
     };
     const filename = filename_obj.asSlice();
 
@@ -545,72 +502,37 @@ pub fn nativeOsRemove(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !vo
         // If file deletion fails due to IsDir, try as directory
         if (file_err == error.IsDir) {
             cwd.deleteDir(filename) catch |dir_err| {
-                if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-                if (nresults >= 2) {
-                    const err_msg = switch (dir_err) {
-                        error.FileNotFound => try vm.gc().allocString("No such file or directory"),
-                        error.AccessDenied => try vm.gc().allocString("Permission denied"),
-                        error.DirNotEmpty => try vm.gc().allocString("Directory not empty"),
-                        else => try vm.gc().allocString("Unknown error"),
-                    };
-                    vm.stack[vm.base + func_reg + 1] = TValue.fromString(err_msg);
-                }
-                return;
+                var msg_buf: [512]u8 = undefined;
+                return results.retStatusMessage(vm, func_reg, nresults, .nil, oserror.fileMessage(&msg_buf, filename, dir_err), oserror.errno(dir_err));
             };
-            if (nresults > 0) vm.stack[vm.base + func_reg] = .{ .boolean = true };
-            return;
+            return results.ret(vm, func_reg, nresults, &[_]TValue{.{ .boolean = true }});
         }
         // File deletion failed for other reason
-        if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-        if (nresults >= 2) {
-            const err_msg = switch (file_err) {
-                error.FileNotFound => try vm.gc().allocString("No such file or directory"),
-                error.AccessDenied => try vm.gc().allocString("Permission denied"),
-                else => try vm.gc().allocString("Unknown error"),
-            };
-            vm.stack[vm.base + func_reg + 1] = TValue.fromString(err_msg);
-        }
-        return;
+        var msg_buf: [512]u8 = undefined;
+        return results.retStatusMessage(vm, func_reg, nresults, .nil, oserror.fileMessage(&msg_buf, filename, file_err), oserror.errno(file_err));
     };
 
-    if (nresults > 0) vm.stack[vm.base + func_reg] = .{ .boolean = true };
+    results.ret(vm, func_reg, nresults, &[_]TValue{.{ .boolean = true }});
 }
 
 /// os.rename(oldname, newname) - Renames file or directory from oldname to newname
 pub fn nativeOsRename(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void {
-    if (nresults == 0) return;
-
     if (nargs < 2) {
-        vm.stack[vm.base + func_reg] = .nil;
-        if (nresults >= 2) {
-            const msg = if (nargs < 1)
-                "bad argument #1 to 'rename' (string expected)"
-            else
-                "bad argument #2 to 'rename' (string expected)";
-            const err_msg = try vm.gc().allocString(msg);
-            vm.stack[vm.base + func_reg + 1] = TValue.fromString(err_msg);
-        }
-        return;
+        const msg = if (nargs < 1)
+            "bad argument #1 to 'rename' (string expected)"
+        else
+            "bad argument #2 to 'rename' (string expected)";
+        return results.retStatusMessage(vm, func_reg, nresults, .nil, msg, @intFromEnum(std.c.E.INVAL));
     }
 
     const oldname_arg = vm.stack[vm.base + func_reg + 1];
     const oldname_obj = oldname_arg.asString() orelse {
-        vm.stack[vm.base + func_reg] = .nil;
-        if (nresults >= 2) {
-            const err_msg = try vm.gc().allocString("bad argument #1 to 'rename' (string expected)");
-            vm.stack[vm.base + func_reg + 1] = TValue.fromString(err_msg);
-        }
-        return;
+        return results.retStatusMessage(vm, func_reg, nresults, .nil, "bad argument #1 to 'rename' (string expected)", @intFromEnum(std.c.E.INVAL));
     };
 
     const newname_arg = vm.stack[vm.base + func_reg + 2];
     const newname_obj = newname_arg.asString() orelse {
-        vm.stack[vm.base + func_reg] = .nil;
-        if (nresults >= 2) {
-            const err_msg = try vm.gc().allocString("bad argument #2 to 'rename' (string expected)");
-            vm.stack[vm.base + func_reg + 1] = TValue.fromString(err_msg);
-        }
-        return;
+        return results.retStatusMessage(vm, func_reg, nresults, .nil, "bad argument #2 to 'rename' (string expected)", @intFromEnum(std.c.E.INVAL));
     };
 
     const oldname = oldname_obj.asSlice();
@@ -618,20 +540,10 @@ pub fn nativeOsRename(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !vo
 
     const cwd = std.fs.cwd();
     cwd.rename(oldname, newname) catch |err| {
-        vm.stack[vm.base + func_reg] = .nil;
-        if (nresults >= 2) {
-            const err_msg = switch (err) {
-                error.FileNotFound => try vm.gc().allocString("No such file or directory"),
-                error.AccessDenied => try vm.gc().allocString("Permission denied"),
-                error.PathAlreadyExists => try vm.gc().allocString("File exists"),
-                else => try vm.gc().allocString("Unknown error"),
-            };
-            vm.stack[vm.base + func_reg + 1] = TValue.fromString(err_msg);
-        }
-        return;
+        return results.retStatusMessage(vm, func_reg, nresults, .nil, oserror.strerror(err), oserror.errno(err));
     };
 
-    vm.stack[vm.base + func_reg] = .{ .boolean = true };
+    results.ret(vm, func_reg, nresults, &[_]TValue{.{ .boolean = true }});
 }
 
 /// os.setlocale(locale [, category]) - Sets the current locale of the program

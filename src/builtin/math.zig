@@ -6,6 +6,7 @@
 const std = @import("std");
 const TValue = @import("../runtime/value.zig").TValue;
 const object = @import("../runtime/gc/object.zig");
+const results = @import("results.zig");
 
 const LuaRng = struct {
     state: [4]u64,
@@ -517,31 +518,26 @@ pub fn nativeMathLog(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !voi
 /// math.modf(x) - Returns the integral and fractional parts of x
 pub fn nativeMathModf(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void {
     _ = nargs;
-    if (nresults == 0) return;
 
     const arg = vm.stack[vm.base + func_reg + 1];
     const x = arg.toNumber() orelse {
-        vm.stack[vm.base + func_reg] = .nil;
-        if (nresults > 1) vm.stack[vm.base + func_reg + 1] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{ .nil, .nil });
     };
 
     const integral = @trunc(x);
     const fractional = if (std.math.isInf(x)) 0.0 else x - integral;
 
     // First result: integral part (as integer if it fits)
-    if (integral >= @as(f64, @floatFromInt(std.math.minInt(i64))) and
+    const integral_value: TValue = if (integral >= @as(f64, @floatFromInt(std.math.minInt(i64))) and
         integral <= @as(f64, @floatFromInt(std.math.maxInt(i64))))
-    {
-        vm.stack[vm.base + func_reg] = .{ .integer = @intFromFloat(integral) };
-    } else {
-        vm.stack[vm.base + func_reg] = .{ .number = integral };
-    }
+        .{ .integer = @intFromFloat(integral) }
+    else
+        .{ .number = integral };
 
-    // Second result: fractional part
-    if (nresults > 1) {
-        vm.stack[vm.base + func_reg + 1] = .{ .number = fractional };
-    }
+    results.ret(vm, func_reg, nresults, &[_]TValue{
+        integral_value,
+        .{ .number = fractional },
+    });
 }
 
 /// math.rad(x) - Converts angle x from degrees to radians

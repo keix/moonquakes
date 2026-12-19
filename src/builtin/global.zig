@@ -13,6 +13,7 @@ const call = @import("../vm/call.zig");
 const error_state = @import("../vm/error_state.zig");
 const pipeline = @import("../compiler/pipeline.zig");
 const metamethod = @import("../vm/metamethod.zig");
+const results = @import("results.zig");
 const NativeFn = @import("../runtime/native.zig").NativeFn;
 
 fn stripUtf8Bom(bytes: []const u8) []const u8 {
@@ -663,7 +664,7 @@ pub fn nativePairs(vm: *VM, func_reg: u32, nargs: u32, nresults: u32) !void {
             if (mt.get(TValue.fromString(vm.gc().mm_keys.get(.pairs)))) |pairs_mm| {
                 // Call __pairs(t) and return its results
                 // __pairs should return (iterator, state, initial_key)
-                const copy_n: u32 = @min(nresults, 3);
+                const copy_n = results.limit(vm, func_reg, nresults, 3);
                 var i: u32 = 0;
                 while (i < copy_n) : (i += 1) {
                     vm.stack[vm.base + func_reg + i] = .nil;
@@ -678,12 +679,7 @@ pub fn nativePairs(vm: *VM, func_reg: u32, nargs: u32, nresults: u32) !void {
                     .out = result_slice,
                     .lua_result_base = vm.base + func_reg,
                 });
-                if (nresults > copy_n) {
-                    i = copy_n;
-                    while (i < nresults) : (i += 1) {
-                        vm.stack[vm.base + func_reg + i] = .nil;
-                    }
-                }
+                results.finish(vm, func_reg, nresults, copy_n);
                 return;
             }
         }
@@ -691,23 +687,11 @@ pub fn nativePairs(vm: *VM, func_reg: u32, nargs: u32, nresults: u32) !void {
 
     // Default behavior: return next, table, nil
     const next_nc = try vm.gc().allocNativeClosure(NativeFn.init(.next));
-    vm.stack[vm.base + func_reg] = TValue.fromNativeClosure(next_nc);
-
-    // Return the table
-    if (nresults > 1) {
-        vm.stack[vm.base + func_reg + 1] = table_arg;
-    }
-
-    // Return nil as initial key
-    if (nresults > 2) {
-        vm.stack[vm.base + func_reg + 2] = .nil;
-    }
-    if (nresults > 3) {
-        var i: u32 = 3;
-        while (i < nresults) : (i += 1) {
-            vm.stack[vm.base + func_reg + i] = .nil;
-        }
-    }
+    results.ret(vm, func_reg, nresults, &[_]TValue{
+        TValue.fromNativeClosure(next_nc),
+        table_arg,
+        .nil,
+    });
 }
 
 /// ipairs(t) - Returns three values for iterating over array part of table
@@ -745,48 +729,28 @@ pub fn nativeIpairs(vm: *VM, func_reg: u32, nargs: u32, nresults: u32) !void {
         try vm.gc().tableSet(globals, TValue.fromString(cache_key), val);
         break :blk val;
     };
-    vm.stack[vm.base + func_reg] = iter_val;
-
-    // Return the table
-    if (nresults > 1) {
-        vm.stack[vm.base + func_reg + 1] = table_arg;
-    }
-
-    // Return 0 as initial index
-    if (nresults > 2) {
-        vm.stack[vm.base + func_reg + 2] = .{ .integer = 0 };
-    }
-    if (nresults > 3) {
-        var i: u32 = 3;
-        while (i < nresults) : (i += 1) {
-            vm.stack[vm.base + func_reg + i] = .nil;
-        }
-    }
+    results.ret(vm, func_reg, nresults, &[_]TValue{
+        iter_val,
+        table_arg,
+        .{ .integer = 0 },
+    });
 }
 
 /// ipairs iterator - Returns (index+1, t[index+1]) or nil when done
 pub fn nativeIpairsIterator(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void {
-    if (nresults == 0) return;
-
     if (nargs < 2) {
-        vm.stack[vm.base + func_reg] = .nil;
-        if (nresults > 1) vm.stack[vm.base + func_reg + 1] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     }
 
     const table_arg = vm.stack[vm.base + func_reg + 1];
     const index_arg = vm.stack[vm.base + func_reg + 2];
 
     _ = table_arg.asTable() orelse {
-        vm.stack[vm.base + func_reg] = .nil;
-        if (nresults > 1) vm.stack[vm.base + func_reg + 1] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     };
 
     const current_index = index_arg.toInteger() orelse {
-        vm.stack[vm.base + func_reg] = .nil;
-        if (nresults > 1) vm.stack[vm.base + func_reg + 1] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     };
 
     // Use wrapping addition - Lua integers wrap around on overflow
@@ -798,16 +762,14 @@ pub fn nativeIpairsIterator(vm: anytype, func_reg: u32, nargs: u32, nresults: u3
 
     if (value == null or value.?.isNil()) {
         // No more elements
-        vm.stack[vm.base + func_reg] = .nil;
-        if (nresults > 1) vm.stack[vm.base + func_reg + 1] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     }
 
     // Return index and value
-    vm.stack[vm.base + func_reg] = .{ .integer = next_index };
-    if (nresults > 1) {
-        vm.stack[vm.base + func_reg + 1] = value.?;
-    }
+    results.ret(vm, func_reg, nresults, &[_]TValue{
+        .{ .integer = next_index },
+        value.?,
+    });
 }
 
 /// getmetatable(object) - Returns the metatable of the given object

@@ -49,6 +49,7 @@ pub const api_os_tests = @import("tests/api/os.zig");
 pub const api_metatable_tests = @import("tests/api/metatable.zig");
 pub const api_numeric_tests = @import("tests/api/numeric.zig");
 pub const api_iteration_tests = @import("tests/api/iteration.zig");
+pub const api_multret_tests = @import("tests/api/multret.zig");
 pub const api_error_tests = @import("tests/api/error.zig");
 pub const api_gc_tests = @import("tests/api/gc.zig");
 
