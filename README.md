@@ -79,7 +79,7 @@ Moonquakes is an active work in progress.
 Opcode coverage, implementation milestones, and design notes are tracked publicly to ensure transparency and long-term maintainability.
 
 For detailed progress tracking and internal design documentation, see:  
-Moonquakes Project Notes (Notion) https://lua-v5.notion.site/
+[Moonquakes Project Notes (Notion)](https://zx1.notion.site/Project-Moonquakes-2d8b8ecae494806b9d37eb32007ed5b1)
 
 This page includes opcode checklists, architectural decisions, and future milestones, serving as a living companion to the source code.
 
