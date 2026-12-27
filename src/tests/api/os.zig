@@ -60,7 +60,8 @@ test "os date formats and time table normalization follow Lua contracts" {
         \\local dt = os.date("!*t", 0)
         \\local t = { year = 2024, month = 13, day = 1, hour = 0, min = 0, sec = 0 }
         \\local ts = os.time(t)
-        \\return iso, dt.year, dt.month, dt.day, dt.hour, dt.min, dt.sec, ts, t.year, t.month, t.day
+        \\return iso, dt.year, dt.month, dt.day, dt.hour, dt.min, dt.sec, ts, t.year, t.month, t.day,
+        \\    os.date("!%c", 0)
     );
 
     try api.expectMultiple(result, &[_]TValue{
@@ -75,6 +76,7 @@ test "os date formats and time table normalization follow Lua contracts" {
         .{ .integer = 2025 },
         .{ .integer = 1 },
         .{ .integer = 1 },
+        TValue.fromString(try ctx.base.gc().allocString("Thu Jan  1 00:00:00 1970")),
     });
 }
 

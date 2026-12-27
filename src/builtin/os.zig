@@ -166,7 +166,9 @@ fn formatDateTimeAlloc(allocator: std.mem.Allocator, format: []const u8, dt: *co
             'A' => try out.appendSlice(allocator, weekday_full[@intCast(dt.wday - 1)]),
             'b', 'h' => try out.appendSlice(allocator, month_abbrev[@intCast(dt.month - 1)]),
             'B' => try out.appendSlice(allocator, month_full[@intCast(dt.month - 1)]),
-            'c' => try appendFmtList(&out, allocator, "{s} {s} {d:0>2} {d:0>2}:{d:0>2}:{d:0>2} {d}", .{
+            // The C locale's %c is "%a %b %e %H:%M:%S %Y", so the day is
+            // space-padded rather than zero-padded.
+            'c' => try appendFmtList(&out, allocator, "{s} {s} {d:>2} {d:0>2}:{d:0>2}:{d:0>2} {d}", .{
                 weekday_abbrev[@intCast(dt.wday - 1)],
                 month_abbrev[@intCast(dt.month - 1)],
                 day,
