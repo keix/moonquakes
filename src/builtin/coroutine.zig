@@ -17,6 +17,7 @@ const mnemonics = @import("../vm/mnemonics.zig");
 const vm_gc = @import("../vm/gc.zig");
 const synthetic_frame = @import("../vm/synthetic_frame.zig");
 const yield_state = @import("../vm/yield.zig");
+const results = @import("results.zig");
 
 // Bootstrap frame for first coroutine resume:
 //   CALL   R0, ... (body + resume args)
@@ -430,15 +431,11 @@ pub fn nativeCoroutineRunning(vm: *VM, func_reg: u32, nargs: u32, nresults: u32)
     const current_thread = vm.thread;
     const is_main = vm.isMainThread();
 
-    // Return the thread
-    if (nresults >= 1) {
-        vm.stack[vm.base + func_reg] = TValue.fromThread(current_thread);
-    }
-
-    // Return whether this is the main thread
-    if (nresults >= 2) {
-        vm.stack[vm.base + func_reg + 1] = .{ .boolean = is_main };
-    }
+    // Return the thread and whether it is the main one
+    results.ret(vm, func_reg, nresults, &[_]TValue{
+        TValue.fromThread(current_thread),
+        .{ .boolean = is_main },
+    });
 }
 
 /// coroutine.status(co) - Returns status of coroutine co

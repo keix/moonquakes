@@ -9,6 +9,7 @@ const call = @import("../vm/call.zig");
 const metamethod = @import("../vm/metamethod.zig");
 const object = @import("../runtime/gc/object.zig");
 const interrupt = @import("../interrupt.zig");
+const results = @import("results.zig");
 const NativeFn = @import("../runtime/native.zig").NativeFn;
 const StringObject = object.StringObject;
 const VM = @import("../vm/vm.zig").VM;
@@ -1725,8 +1726,7 @@ pub fn nativeStringFind(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !
 
     // Clamp init to string length
     if (init > str.len) {
-        if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     }
 
     // Optional plain flag
@@ -1741,17 +1741,12 @@ pub fn nativeStringFind(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !
             const start: i64 = @intCast(init + pos + 1); // 1-based
             const end_pos: i64 = start + @as(i64, @intCast(pattern.len)) - 1;
 
-            vm.stack[vm.base + func_reg] = .{ .integer = start };
-            if (nresults > 1) {
-                vm.stack[vm.base + func_reg + 1] = .{ .integer = end_pos };
-            }
-        } else {
-            vm.stack[vm.base + func_reg] = .nil;
-            if (nresults > 1) {
-                vm.stack[vm.base + func_reg + 1] = .nil;
-            }
+            return results.ret(vm, func_reg, nresults, &[_]TValue{
+                .{ .integer = start },
+                .{ .integer = end_pos },
+            });
         }
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     }
 
     try validatePatternOrRaise(vm, pattern);
@@ -1762,28 +1757,33 @@ pub fn nativeStringFind(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !
     while (match_start <= str.len) : (match_start += 1) {
         matcher.reset(match_start);
         if (matcher.match()) {
+            const base = vm.base + func_reg;
             const start: i64 = @intCast(matcher.match_start + 1); // 1-based
             const end_pos: i64 = @intCast(matcher.match_end);
+            const count = results.limit(vm, func_reg, nresults, 2 + matcher.capture_count);
 
-            vm.stack[vm.base + func_reg] = .{ .integer = start };
-            if (nresults > 1) {
-                vm.stack[vm.base + func_reg + 1] = .{ .integer = end_pos };
-            }
+            // Captures are written before the indices: result slot 1 is the
+            // subject-string argument, so it can only be overwritten once
+            // nothing reads `str` any more. The temp root covers the window
+            // where a capture allocation could otherwise sweep the subject.
+            results.openWindow(vm, func_reg, nargs, count);
+            if (!vm.pushTempRoot(str_arg)) return error.OutOfMemory;
+            defer vm.popTempRoots(1);
 
-            if (matcher.capture_count > 0 and nresults > 2) {
-                var i: u32 = 0;
-                var out: u32 = 2;
-                while (i < matcher.capture_count and out < nresults) : (i += 1) {
-                    const cap = matcher.captures[i];
-                    if (cap.is_position) {
-                        vm.stack[vm.base + func_reg + out] = .{ .integer = @intCast(cap.start + 1) };
-                    } else {
-                        const cap_str = try vm.gc().allocString(str[cap.start..cap.end]);
-                        vm.stack[vm.base + func_reg + out] = TValue.fromString(cap_str);
-                    }
-                    out += 1;
+            var i: u32 = 0;
+            while (2 + i < count) : (i += 1) {
+                const cap = matcher.captures[i];
+                if (cap.is_position) {
+                    vm.stack[base + 2 + i] = .{ .integer = @intCast(cap.start + 1) };
+                } else {
+                    const cap_str = try vm.gc().allocString(str[cap.start..cap.end]);
+                    vm.stack[base + 2 + i] = TValue.fromString(cap_str);
                 }
             }
+            if (count > 0) vm.stack[base] = .{ .integer = start };
+            if (count > 1) vm.stack[base + 1] = .{ .integer = end_pos };
+
+            results.finish(vm, func_reg, nresults, count);
             return;
         }
         if (matcher.interrupted) {
@@ -1801,10 +1801,7 @@ pub fn nativeStringFind(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !
         if (pattern.len > 0 and pattern[0] == '^') break;
     }
 
-    vm.stack[vm.base + func_reg] = .nil;
-    if (nresults > 1) {
-        vm.stack[vm.base + func_reg + 1] = .nil;
-    }
+    results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
 }
 
 /// string.match(s, pattern [, init]) - Looks for first match of pattern in string s
@@ -3189,26 +3186,30 @@ pub fn nativeStringPack(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !
 
 /// string.unpack(fmt, s [, pos]) - Returns values packed in string s according to format fmt
 pub fn nativeStringUnpack(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void {
-    if (nresults == 0) return;
-
     if (nargs < 2) {
-        vm.stack[vm.base + func_reg] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     }
 
     const fmt_arg = vm.stack[vm.base + func_reg + 1];
     const fmt_obj = fmt_arg.asString() orelse {
-        vm.stack[vm.base + func_reg] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     };
     const fmt = fmt_obj.asSlice();
 
     const str_arg = vm.stack[vm.base + func_reg + 2];
     const str_obj = str_arg.asString() orelse {
-        vm.stack[vm.base + func_reg] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     };
     const data = str_obj.asSlice();
+
+    // Both arguments live in slots the results overwrite, and the string
+    // options allocate while `fmt` and `data` are still being read.
+    if (!vm.pushTempRoot(fmt_arg)) return error.OutOfMemory;
+    if (!vm.pushTempRoot(str_arg)) {
+        vm.popTempRoots(1);
+        return error.OutOfMemory;
+    }
+    defer vm.popTempRoots(2);
 
     // Get optional starting position (1-based)
     var data_pos: usize = 0;
@@ -3227,7 +3228,16 @@ pub fn nativeStringUnpack(vm: anytype, func_reg: u32, nargs: u32, nresults: u32)
     var fmt_pos: usize = 0;
     var result_idx: u32 = 0;
 
-    while (fmt_pos < fmt.len and result_idx < nresults) {
+    // A multret caller takes every value the format yields, bounded only by
+    // the room left on the stack.
+    const base = vm.base + func_reg;
+    const max_results = results.limit(vm, func_reg, nresults, std.math.maxInt(u32));
+
+    while (fmt_pos < fmt.len and result_idx < max_results) {
+        // Results written so far must be reachable while the string options
+        // allocate: the collector only scans the stack up to vm.top.
+        if (vm.top < base + result_idx) vm.top = base + result_idx;
+
         const c = fmt[fmt_pos];
         fmt_pos += 1;
 
@@ -3435,7 +3445,10 @@ pub fn nativeStringUnpack(vm: anytype, func_reg: u32, nargs: u32, nresults: u32)
     }
 
     // Return final position (1-based) as last return value
-    if (result_idx < nresults) {
-        vm.stack[vm.base + func_reg + result_idx] = .{ .integer = @intCast(data_pos + 1) };
+    if (result_idx < max_results) {
+        vm.stack[base + result_idx] = .{ .integer = @intCast(data_pos + 1) };
+        result_idx += 1;
     }
+
+    results.finish(vm, func_reg, nresults, result_idx);
 }

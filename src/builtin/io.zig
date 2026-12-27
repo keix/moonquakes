@@ -11,6 +11,8 @@ const FileObject = object.FileObject;
 const FileKind = object.FileKind;
 const GC = @import("../runtime/gc/gc.zig").GC;
 const NativeFn = @import("../runtime/native.zig").NativeFn;
+const results = @import("results.zig");
+const oserror = @import("oserror.zig");
 
 fn tableSet(gc: anytype, table: *TableObject, key: TValue, value: TValue) !void {
     try gc.tableSet(table, key, value);
@@ -602,6 +604,9 @@ fn tryHandleMultiRead(
 
     var cur_pos: usize = pos;
     var out_idx: u32 = 0;
+    // Lua stops at the first format that fails, and that failing nil is still
+    // one of the results; `produced` tracks where that leaves us.
+    var produced: u32 = fmt_count;
     while (out_idx < fmt_count) : (out_idx += 1) {
         const fmt_val: TValue = if (fmt_arg_count > 0 and out_idx < fmt_arg_count)
             vm.stack[fmt_arg_start + out_idx]
@@ -611,6 +616,7 @@ fn tryHandleMultiRead(
         if (fmt_val.toInteger()) |count_i| {
             if (count_i < 0) {
                 vm.stack[vm.base + func_reg + out_idx] = .nil;
+                produced = out_idx + 1;
                 break;
             }
             const count: usize = @intCast(count_i);
@@ -624,6 +630,7 @@ fn tryHandleMultiRead(
             }
             if (cur_pos >= content.len) {
                 vm.stack[vm.base + func_reg + out_idx] = .nil;
+                produced = out_idx + 1;
                 break;
             }
             const end = @min(content.len, cur_pos + count);
@@ -645,6 +652,7 @@ fn tryHandleMultiRead(
             const keep_nl = std.mem.eql(u8, fmt, "L");
             if (cur_pos >= content.len) {
                 vm.stack[vm.base + func_reg + out_idx] = .nil;
+                produced = out_idx + 1;
                 break;
             }
             var end = cur_pos;
@@ -663,6 +671,7 @@ fn tryHandleMultiRead(
                 continue;
             }
             vm.stack[vm.base + func_reg + out_idx] = .nil;
+            produced = out_idx + 1;
             break;
         }
 
@@ -670,14 +679,18 @@ fn tryHandleMultiRead(
     }
 
     const clear_upto: u32 = @max(nresults, fmt_count + 1);
-    if (clear_upto > fmt_count) {
-        var fill = fmt_count;
-        while (fill < clear_upto) : (fill += 1) {
-            vm.stack[vm.base + func_reg + fill] = .nil;
-        }
+    var fill = produced;
+    while (fill < clear_upto) : (fill += 1) {
+        vm.stack[vm.base + func_reg + fill] = .nil;
     }
+    results.finish(vm, func_reg, nresults, produced);
 
-    try tableSet(vm.gc(), file_table, TValue.fromString(pos_key), .{ .integer = @intCast(cur_pos) });
+    // The results have overwritten the handle argument, so `file_table` has no
+    // stack root left: hold it across the key allocation below.
+    if (!vm.pushTempRoot(TValue.fromTable(file_table))) return error.OutOfMemory;
+    defer vm.popTempRoots(1);
+    const pos_store_key = try vm.gc().allocString(FILE_POS_KEY);
+    try tableSet(vm.gc(), file_table, TValue.fromString(pos_store_key), .{ .integer = @intCast(cur_pos) });
     return true;
 }
 
@@ -1749,15 +1762,13 @@ pub fn nativeIoOpen(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void
     vm.reserveSlots(func_reg, 5);
 
     if (nargs < 1) {
-        if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     }
 
     // Get filename
     const filename_arg = vm.stack[vm.base + func_reg + 1];
     const filename_obj = filename_arg.asString() orelse {
-        if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     };
     const filename = filename_obj.asSlice();
 
@@ -1780,26 +1791,16 @@ pub fn nativeIoOpen(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void
     // Handle read mode
     if (primary_mode == 'r') {
         // Open and read the file
-        const file = std.fs.cwd().openFile(filename, .{}) catch {
-            if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-            if (nresults > 1) {
-                const err_str = try vm.gc().allocString("cannot open file");
-                vm.stack[vm.base + func_reg + 1] = TValue.fromString(err_str);
-            }
-            if (nresults > 2) vm.stack[vm.base + func_reg + 2] = .{ .integer = 1 };
-            return;
+        const file = std.fs.cwd().openFile(filename, .{}) catch |err| {
+            var msg_buf: [512]u8 = undefined;
+            return results.retStatusMessage(vm, func_reg, nresults, .nil, oserror.fileMessage(&msg_buf, filename, err), oserror.errno(err));
         };
         defer file.close();
 
         // Read entire file content
-        const content = file.readToEndAlloc(vm.gc().allocator, 10 * 1024 * 1024) catch {
-            if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-            if (nresults > 1) {
-                const err_str = try vm.gc().allocString("cannot read file");
-                vm.stack[vm.base + func_reg + 1] = TValue.fromString(err_str);
-            }
-            if (nresults > 2) vm.stack[vm.base + func_reg + 2] = .{ .integer = 1 };
-            return;
+        const content = file.readToEndAlloc(vm.gc().allocator, 10 * 1024 * 1024) catch |err| {
+            var msg_buf: [512]u8 = undefined;
+            return results.retStatusMessage(vm, func_reg, nresults, .nil, oserror.fileMessage(&msg_buf, filename, err), oserror.errno(err));
         };
         defer vm.gc().allocator.free(content);
 
@@ -1842,23 +1843,18 @@ pub fn nativeIoOpen(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void
         const mt = try createFileMetatable(vm, func_reg + 2);
         setTableMetatable(vm.gc(), file_table, mt);
 
-        if (nresults == 0) {
-            vm.stack[vm.base + func_reg] = .nil;
-        }
+        // Slots 1 and 2 were scratch space for the handle and its metatable;
+        // nil them so a (file, err, code) call site does not see them.
+        results.finish(vm, func_reg, nresults, 1);
         return;
     }
 
     // Handle write mode ("w" - truncate or create)
     if (primary_mode == 'w') {
         // Open/create file with truncation
-        const os_file = std.fs.cwd().createFile(filename, .{}) catch {
-            if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-            if (nresults > 1) {
-                const err_str = try vm.gc().allocString("cannot open file");
-                vm.stack[vm.base + func_reg + 1] = TValue.fromString(err_str);
-            }
-            if (nresults > 2) vm.stack[vm.base + func_reg + 2] = .{ .integer = 1 };
-            return;
+        const os_file = std.fs.cwd().createFile(filename, .{}) catch |err| {
+            var msg_buf: [512]u8 = undefined;
+            return results.retStatusMessage(vm, func_reg, nresults, .nil, oserror.fileMessage(&msg_buf, filename, err), oserror.errno(err));
         };
 
         // Create FileObject to manage the OS handle
@@ -1898,23 +1894,18 @@ pub fn nativeIoOpen(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void
         const mt = try createFileMetatable(vm, func_reg + 2);
         setTableMetatable(vm.gc(), file_table, mt);
 
-        if (nresults == 0) {
-            vm.stack[vm.base + func_reg] = .nil;
-        }
+        // Slots 1 and 2 were scratch space for the handle and its metatable;
+        // nil them so a (file, err, code) call site does not see them.
+        results.finish(vm, func_reg, nresults, 1);
         return;
     }
 
     // Handle append mode ("a" - append or create)
     if (primary_mode == 'a') {
         // Open file for appending (create if doesn't exist)
-        const os_file = std.fs.cwd().createFile(filename, .{ .truncate = false }) catch {
-            if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-            if (nresults > 1) {
-                const err_str = try vm.gc().allocString("cannot open file");
-                vm.stack[vm.base + func_reg + 1] = TValue.fromString(err_str);
-            }
-            if (nresults > 2) vm.stack[vm.base + func_reg + 2] = .{ .integer = 1 };
-            return;
+        const os_file = std.fs.cwd().createFile(filename, .{ .truncate = false }) catch |err| {
+            var msg_buf: [512]u8 = undefined;
+            return results.retStatusMessage(vm, func_reg, nresults, .nil, oserror.fileMessage(&msg_buf, filename, err), oserror.errno(err));
         };
 
         // Seek to end for append semantics
@@ -1958,9 +1949,9 @@ pub fn nativeIoOpen(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void
         const mt = try createFileMetatable(vm, func_reg + 2);
         setTableMetatable(vm.gc(), file_table, mt);
 
-        if (nresults == 0) {
-            vm.stack[vm.base + func_reg] = .nil;
-        }
+        // Slots 1 and 2 were scratch space for the handle and its metatable;
+        // nil them so a (file, err, code) call site does not see them.
+        results.finish(vm, func_reg, nresults, 1);
         return;
     }
 
@@ -2216,17 +2207,13 @@ pub fn nativeIoPopen(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !voi
 /// Supports: "*a" (read all), "*l" (read line), "*L" (line with newline), "*n" (read number)
 /// Default format is "*l" (read line without newline)
 pub fn nativeIoRead(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void {
-    if (nresults == 0) return;
-
     // Delegate to default input handle's file:read(self, ...) path.
     const io_key = try vm.gc().allocString("io");
     const io_val = vm.globals().get(TValue.fromString(io_key)) orelse {
-        vm.stack[vm.base + func_reg] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     };
     const io_table = io_val.asTable() orelse {
-        vm.stack[vm.base + func_reg] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     };
 
     const default_input_key = try vm.gc().allocString(IO_DEFAULT_INPUT_KEY);
@@ -2252,8 +2239,7 @@ pub fn nativeIoRead(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void
             if (closed_val.toBoolean()) return vm.raiseString(" input file is closed");
         }
     } else {
-        vm.stack[vm.base + func_reg] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     }
 
     vm.reserveSlots(func_reg, nargs + 3);
@@ -2798,14 +2784,12 @@ pub fn nativeFileLines(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !v
 /// For popen handles, returns the captured output
 pub fn nativeFileRead(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void {
     if (nargs < 1) {
-        if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     }
     // Get the file handle table (self)
     const self_arg = vm.stack[vm.base + func_reg + 1];
     const file_table = self_arg.asTable() orelse {
-        if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     };
 
     // Check if closed
@@ -2813,8 +2797,7 @@ pub fn nativeFileRead(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !vo
     if (file_table.get(TValue.fromString(closed_key))) |closed_val| {
         if (closed_val.toBoolean()) {
             // File is closed
-            if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-            return;
+            return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
         }
     }
 
@@ -2827,13 +2810,7 @@ pub fn nativeFileRead(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !vo
             const can_read = mode.len > 0 and
                 (mode[0] == 'r' or std.mem.indexOfScalar(u8, mode, '+') != null);
             if (!can_read) {
-                if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-                if (nresults > 1) {
-                    const err_str = try vm.gc().allocString("file is not readable");
-                    vm.stack[vm.base + func_reg + 1] = TValue.fromString(err_str);
-                }
-                if (nresults > 2) vm.stack[vm.base + func_reg + 2] = .{ .integer = 1 };
-                return;
+                return results.retStatusMessage(vm, func_reg, nresults, .nil, "file is not readable", 1);
             }
         }
     }
@@ -2852,12 +2829,10 @@ pub fn nativeFileRead(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !vo
     // Get stored output (full content)
     const output_key = try vm.gc().allocString(FILE_OUTPUT_KEY);
     const output_val = file_table.get(TValue.fromString(output_key)) orelse {
-        if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     };
     const output_str = output_val.asString() orelse {
-        if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-        return;
+        return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
     };
     const content = output_str.asSlice();
 
@@ -2880,63 +2855,37 @@ pub fn nativeFileRead(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !vo
         return;
     }
 
-    // Handle different formats
+    // Handle different formats. Each branch leaves its single result in the
+    // result slot and publishes it with `results.ret` on the way out, so a
+    // multret caller sees it and extra requested slots are nil.
     if (std.mem.eql(u8, format, "a")) {
-        // Read all from current position
-        const remaining = content[pos..];
-        if (remaining.len == 0) {
-            // Return empty string at EOF (Lua behavior)
-            const empty_str = try vm.gc().allocString("");
-            if (nresults > 0) vm.stack[vm.base + func_reg] = TValue.fromString(empty_str);
-        } else {
-            const result_str = try vm.gc().allocString(remaining);
-            if (nresults > 0) vm.stack[vm.base + func_reg] = TValue.fromString(result_str);
-        }
+        // Read all from current position; an empty tail reads as "" (Lua behavior)
+        const result_str = try vm.gc().allocString(content[pos..]);
+        results.ret(vm, func_reg, nresults, &[_]TValue{TValue.fromString(result_str)});
+
         // Update position to end
         try tableSet(vm.gc(), file_table, TValue.fromString(pos_key), .{ .integer = @intCast(content.len) });
-    } else if (std.mem.eql(u8, format, "l")) {
-        // Read line (without newline)
+    } else if (std.mem.eql(u8, format, "l") or std.mem.eql(u8, format, "L")) {
+        // Read line, with the newline only for "L"
         if (pos >= content.len) {
-            if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-            return;
+            return results.ret(vm, func_reg, nresults, &[_]TValue{.nil});
         }
 
         // Find newline from current position
         var end: usize = pos;
         while (end < content.len and content[end] != '\n') : (end += 1) {}
+        const keep_newline = format[0] == 'L';
+        const line_end = if (keep_newline and end < content.len) end + 1 else end;
 
-        const line = content[pos..end];
-        const line_str = try vm.gc().allocString(line);
-        if (nresults > 0) {
-            vm.stack[vm.base + func_reg] = TValue.fromString(line_str);
-        }
+        const line_str = try vm.gc().allocString(content[pos..line_end]);
+        results.ret(vm, func_reg, nresults, &[_]TValue{TValue.fromString(line_str)});
 
         // Update position (skip past newline if present)
         const new_pos: i64 = @intCast(if (end < content.len) end + 1 else end);
         try tableSet(vm.gc(), file_table, TValue.fromString(pos_key), .{ .integer = new_pos });
-    } else if (std.mem.eql(u8, format, "L")) {
-        // Read line (with newline)
-        if (pos >= content.len) {
-            if (nresults > 0) vm.stack[vm.base + func_reg] = .nil;
-            return;
-        }
-
-        // Find newline from current position
-        var end: usize = pos;
-        while (end < content.len and content[end] != '\n') : (end += 1) {}
-        if (end < content.len) end += 1; // Include newline
-
-        const line = content[pos..end];
-        const line_str = try vm.gc().allocString(line);
-        if (nresults > 0) {
-            vm.stack[vm.base + func_reg] = TValue.fromString(line_str);
-        }
-
-        // Update position
-        try tableSet(vm.gc(), file_table, TValue.fromString(pos_key), .{ .integer = @intCast(end) });
     } else if (std.mem.eql(u8, format, "n")) {
         const res = readLuaNumberFromContent(content, pos);
-        if (nresults > 0) vm.stack[vm.base + func_reg] = res.value orelse .nil;
+        results.ret(vm, func_reg, nresults, &[_]TValue{res.value orelse .nil});
         try tableSet(vm.gc(), file_table, TValue.fromString(pos_key), .{ .integer = @intCast(res.new_pos) });
     } else {
         return vm.raiseString("invalid format");
