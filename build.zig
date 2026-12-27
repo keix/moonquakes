@@ -131,6 +131,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    // os.date/os.time reach libc for the host time zone.
+    moonquakes_tests.linkLibC();
+
     const run_moonquakes_tests = b.addRunArtifact(moonquakes_tests);
     test_step.dependOn(&run_moonquakes_tests.step);
 
@@ -179,6 +182,8 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             }),
         });
+
+        test_exe.linkLibC();
 
         const run_test = b.addRunArtifact(test_exe);
 
