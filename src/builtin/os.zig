@@ -9,6 +9,7 @@ const object = @import("../runtime/gc/object.zig");
 const TableObject = object.TableObject;
 const results = @import("results.zig");
 const oserror = @import("oserror.zig");
+const ctime = @import("ctime.zig");
 
 fn makeShellScript(allocator: std.mem.Allocator, cmd: []const u8) ![]u8 {
     if (std.mem.trim(u8, cmd, " \t\r\n").len == 0) {
@@ -31,12 +32,48 @@ const DateTime = struct {
     sec: i64, // 0-59
     wday: i64, // 1-7, Sunday is 1
     yday: i64, // 1-366
+    isdst: bool = false,
+    /// Seconds east of UTC, printed by %z.
+    gmtoff: i64 = 0,
+    /// Zone abbreviation printed by %Z. Borrowed from libc's static storage,
+    /// so it only stays valid until the next conversion — long enough to
+    /// format the result and copy it onto the Lua stack.
+    zone: []const u8 = "UTC",
 };
 
-/// Convert Unix timestamp to broken-down time
-fn epochToDateTime(timestamp: i64, use_utc: bool) DateTime {
-    _ = use_utc; // TODO: handle timezone offset for local time
+/// Convert a Unix timestamp to broken-down time, in the host time zone unless
+/// `use_utc` is set. Null when the host cannot represent the date, which is
+/// the failure os.date reports.
+fn epochToDateTime(timestamp: i64, use_utc: bool) ?DateTime {
+    if (ctime.supported) {
+        const tm_opt = if (use_utc) ctime.utcTime(timestamp) else ctime.localTime(timestamp);
+        const tm = tm_opt orelse return null;
+        return dateTimeFromTm(&tm);
+    }
+    // Without libc's zone handling every conversion is UTC, the behaviour this
+    // library had before local time was wired up.
+    return utcDateTime(timestamp);
+}
 
+fn dateTimeFromTm(tm: *const ctime.Tm) DateTime {
+    return .{
+        .year = @as(i64, tm.year) + 1900,
+        .month = @as(i64, tm.mon) + 1,
+        .day = tm.mday,
+        .hour = tm.hour,
+        .min = tm.min,
+        .sec = tm.sec,
+        .wday = @as(i64, tm.wday) + 1,
+        .yday = @as(i64, tm.yday) + 1,
+        .isdst = tm.isdst > 0,
+        .gmtoff = tm.gmtoff,
+        .zone = ctime.zoneName(tm),
+    };
+}
+
+/// Pure-Zig UTC conversion, used as the fallback above and by os.time when
+/// libc cannot normalize a date table for us.
+fn utcDateTime(timestamp: i64) DateTime {
     var days = @divFloor(timestamp, 86400);
     var remaining = @mod(timestamp, 86400);
     if (remaining < 0) {
@@ -129,7 +166,9 @@ fn formatDateTimeAlloc(allocator: std.mem.Allocator, format: []const u8, dt: *co
             'A' => try out.appendSlice(allocator, weekday_full[@intCast(dt.wday - 1)]),
             'b', 'h' => try out.appendSlice(allocator, month_abbrev[@intCast(dt.month - 1)]),
             'B' => try out.appendSlice(allocator, month_full[@intCast(dt.month - 1)]),
-            'c' => try appendFmtList(&out, allocator, "{s} {s} {d:0>2} {d:0>2}:{d:0>2}:{d:0>2} {d}", .{
+            // The C locale's %c is "%a %b %e %H:%M:%S %Y", so the day is
+            // space-padded rather than zero-padded.
+            'c' => try appendFmtList(&out, allocator, "{s} {s} {d:>2} {d:0>2}:{d:0>2}:{d:0>2} {d}", .{
                 weekday_abbrev[@intCast(dt.wday - 1)],
                 month_abbrev[@intCast(dt.month - 1)],
                 day,
@@ -152,6 +191,8 @@ fn formatDateTimeAlloc(allocator: std.mem.Allocator, format: []const u8, dt: *co
             'X' => try appendFmtList(&out, allocator, "{d:0>2}:{d:0>2}:{d:0>2}", .{ hour, min, sec }),
             'y' => try appendFmtList(&out, allocator, "{d:0>2}", .{year_short}),
             'Y' => try appendFmtList(&out, allocator, "{d}", .{dt.year}),
+            'z' => try appendUtcOffset(&out, allocator, dt.gmtoff),
+            'Z' => try out.appendSlice(allocator, dt.zone),
             '%' => try out.appendSlice(allocator, "%"),
             else => return error.InvalidConversionSpecifier,
         }
@@ -159,6 +200,17 @@ fn formatDateTimeAlloc(allocator: std.mem.Allocator, format: []const u8, dt: *co
     }
 
     return out.toOwnedSlice(allocator);
+}
+
+/// %z: the UTC offset as +HHMM / -HHMM.
+fn appendUtcOffset(out: *std.ArrayList(u8), allocator: std.mem.Allocator, gmtoff: i64) error{OutOfMemory}!void {
+    const sign: u8 = if (gmtoff < 0) '-' else '+';
+    const magnitude: u64 = @intCast(@abs(gmtoff));
+    try appendFmtList(out, allocator, "{c}{d:0>2}{d:0>2}", .{
+        sign,
+        @divFloor(magnitude, 3600),
+        @divFloor(@mod(magnitude, 3600), 60),
+    });
 }
 
 fn hour12u(hour: u64) u64 {
@@ -227,12 +279,28 @@ fn readDateFieldInt(table: *TableObject, vm: anytype, name: []const u8, required
     };
 }
 
-fn checkFieldIntBound(vm: anytype, name: []const u8, value: i64) !void {
-    if (value < std.math.minInt(i32) or value > std.math.maxInt(i32)) {
+/// Lua checks each date field against the range of the matching `struct tm`
+/// member, which is the field value shifted by `delta` (1900 for the year,
+/// 1 for the month, 0 elsewhere).
+fn checkFieldIntBound(vm: anytype, name: []const u8, value: i64, delta: i64) !void {
+    const shifted: i128 = @as(i128, value) - delta;
+    if (shifted < std.math.minInt(i32) or shifted > std.math.maxInt(i32)) {
         var msg_buf: [80]u8 = undefined;
         const msg = try std.fmt.bufPrint(&msg_buf, "field '{s}' is out-of-bound", .{name});
         return vm.raiseString(msg);
     }
+}
+
+/// Reads the optional 'isdst' flag: absent leaves the DST state unknown, which
+/// is what lets mktime pick the offset itself.
+fn readDateFieldDst(table: *TableObject, vm: anytype) !?bool {
+    const value_opt = try getDateField(table, vm, "isdst");
+    const value = value_opt orelse return null;
+    return switch (value) {
+        .nil => null,
+        .boolean => |b| b,
+        else => true,
+    };
 }
 
 fn normalizeYearMonth(year: *i64, month: *i64) void {
@@ -244,6 +312,20 @@ fn normalizeYearMonth(year: *i64, month: *i64) void {
 fn writeDateField(table: *TableObject, vm: anytype, name: []const u8, value: TValue) !void {
     const key = try vm.gc().allocString(name);
     try vm.gc().tableSet(table, TValue.fromString(key), value);
+}
+
+/// os.time reports the date table back with the fields the conversion
+/// normalized; 'isdst' is written separately because it stays untouched when
+/// the host leaves the DST state unknown.
+fn writeNormalizedFields(table: *TableObject, vm: anytype, dt: DateTime) !void {
+    try writeDateField(table, vm, "year", .{ .integer = dt.year });
+    try writeDateField(table, vm, "month", .{ .integer = dt.month });
+    try writeDateField(table, vm, "day", .{ .integer = dt.day });
+    try writeDateField(table, vm, "hour", .{ .integer = dt.hour });
+    try writeDateField(table, vm, "min", .{ .integer = dt.min });
+    try writeDateField(table, vm, "sec", .{ .integer = dt.sec });
+    try writeDateField(table, vm, "wday", .{ .integer = dt.wday });
+    try writeDateField(table, vm, "yday", .{ .integer = dt.yday });
 }
 
 fn appendFmtList(out: *std.ArrayList(u8), allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
@@ -305,7 +387,8 @@ pub fn nativeOsDate(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void
     }
 
     // Convert to broken-down time
-    const dt = epochToDateTime(timestamp, use_utc);
+    const dt = epochToDateTime(timestamp, use_utc) orelse
+        return vm.raiseString("date result cannot be represented in this installation");
 
     // Check for "*t" format - return table
     if (std.mem.eql(u8, format, "*t")) {
@@ -344,9 +427,9 @@ pub fn nativeOsDate(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void
         const yday_key = try vm.gc().allocString("yday");
         try vm.gc().tableSet(table, TValue.fromString(yday_key), .{ .integer = dt.yday });
 
-        // isdst (daylight saving, always false for now)
+        // isdst (daylight saving, as reported by the host zone)
         const isdst_key = try vm.gc().allocString("isdst");
-        try vm.gc().tableSet(table, TValue.fromString(isdst_key), .{ .boolean = false });
+        try vm.gc().tableSet(table, TValue.fromString(isdst_key), .{ .boolean = dt.isdst });
 
         vm.stack[vm.base + func_reg] = TValue.fromTable(table);
         return;
@@ -619,49 +702,61 @@ pub fn nativeOsTime(vm: anytype, func_reg: u32, nargs: u32, nresults: u32) !void
         const hour = try readDateFieldInt(table, vm, "hour", false, 12);
         const min = try readDateFieldInt(table, vm, "min", false, 0);
         const sec = try readDateFieldInt(table, vm, "sec", false, 0);
+        const isdst = try readDateFieldDst(table, vm);
 
-        try checkFieldIntBound(vm, "month", month);
-        try checkFieldIntBound(vm, "day", day);
-        try checkFieldIntBound(vm, "hour", hour);
-        try checkFieldIntBound(vm, "min", min);
-        try checkFieldIntBound(vm, "sec", sec);
+        // Each field has to survive the trip through `struct tm`'s c_int
+        // members, year as tm_year and month as tm_mon.
+        try checkFieldIntBound(vm, "year", year, 1900);
+        try checkFieldIntBound(vm, "month", month, 1);
+        try checkFieldIntBound(vm, "day", day, 0);
+        try checkFieldIntBound(vm, "hour", hour, 0);
+        try checkFieldIntBound(vm, "min", min, 0);
+        try checkFieldIntBound(vm, "sec", sec, 0);
 
-        // Check bounds before computing tm_year to prevent overflow.
-        // tm_year = year - 1900 must: (1) not overflow i64, (2) fit in i32.
-        // Safe range: year in [minInt(i32) + 1900, maxInt(i32) + 1900]
-        const min_year = @as(i64, std.math.minInt(i32)) + 1900;
-        const max_year = @as(i64, std.math.maxInt(i32)) + 1900;
-        if (year < min_year or year > max_year) {
-            return vm.raiseString("field 'year' is out-of-bound");
-        }
+        // The table describes local time, so mktime does the conversion: it
+        // applies the host zone, resolves DST and normalizes the fields.
+        const timestamp = if (ctime.supported) blk: {
+            var tm = ctime.Tm{
+                .sec = @intCast(sec),
+                .min = @intCast(min),
+                .hour = @intCast(hour),
+                .mday = @intCast(day),
+                .mon = @intCast(month - 1),
+                .year = @intCast(year - 1900),
+                .isdst = if (isdst) |dst| @intFromBool(dst) else -1,
+            };
+            const seconds = ctime.makeTime(&tm) orelse
+                return vm.raiseString("time result cannot be represented in this installation");
 
-        normalizeYearMonth(&year, &month);
+            // Lua 5.4 updates the date table with the normalized fields.
+            try writeNormalizedFields(table, vm, dateTimeFromTm(&tm));
+            if (tm.isdst >= 0) {
+                try writeDateField(table, vm, "isdst", .{ .boolean = tm.isdst > 0 });
+            }
+            break :blk seconds;
+        } else blk: {
+            // No libc zone support: the fields are read as UTC.
+            normalizeYearMonth(&year, &month);
 
-        const days = daysFromCivil(year, month, 1) + (day - 1);
-        const ts128: i128 = @as(i128, days) * 86400 +
-            @as(i128, hour) * 3600 +
-            @as(i128, min) * 60 +
-            @as(i128, sec);
-        if (ts128 < std.math.minInt(i64) or ts128 > std.math.maxInt(i64)) {
-            return vm.raiseString("time result is out-of-bound");
-        }
-        const timestamp: i64 = @intCast(ts128);
-        const normalized = epochToDateTime(timestamp, false);
-        const normalized_tm_year = normalized.year - 1900;
-        if (normalized_tm_year < std.math.minInt(i32) or normalized_tm_year > std.math.maxInt(i32)) {
-            return vm.raiseString("time cannot be represented in this installation");
-        }
+            const days = daysFromCivil(year, month, 1) + (day - 1);
+            const ts128: i128 = @as(i128, days) * 86400 +
+                @as(i128, hour) * 3600 +
+                @as(i128, min) * 60 +
+                @as(i128, sec);
+            if (ts128 < std.math.minInt(i64) or ts128 > std.math.maxInt(i64)) {
+                return vm.raiseString("time result is out-of-bound");
+            }
+            const seconds: i64 = @intCast(ts128);
+            const normalized = utcDateTime(seconds);
+            const normalized_tm_year = normalized.year - 1900;
+            if (normalized_tm_year < std.math.minInt(i32) or normalized_tm_year > std.math.maxInt(i32)) {
+                return vm.raiseString("time cannot be represented in this installation");
+            }
 
-        // Lua 5.4 updates the date table with normalized fields.
-        try writeDateField(table, vm, "year", .{ .integer = normalized.year });
-        try writeDateField(table, vm, "month", .{ .integer = normalized.month });
-        try writeDateField(table, vm, "day", .{ .integer = normalized.day });
-        try writeDateField(table, vm, "hour", .{ .integer = normalized.hour });
-        try writeDateField(table, vm, "min", .{ .integer = normalized.min });
-        try writeDateField(table, vm, "sec", .{ .integer = normalized.sec });
-        try writeDateField(table, vm, "wday", .{ .integer = normalized.wday });
-        try writeDateField(table, vm, "yday", .{ .integer = normalized.yday });
-        try writeDateField(table, vm, "isdst", .{ .boolean = false });
+            try writeNormalizedFields(table, vm, normalized);
+            try writeDateField(table, vm, "isdst", .{ .boolean = false });
+            break :blk seconds;
+        };
 
         if (nresults > 0) {
             vm.stack[vm.base + func_reg] = .{ .integer = timestamp };
